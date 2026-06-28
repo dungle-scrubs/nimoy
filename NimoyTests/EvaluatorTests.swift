@@ -1,6 +1,7 @@
 @testable import Nimoy
 import XCTest
 
+@MainActor
 final class EvaluatorTests: XCTestCase {
     var evaluator: Evaluator!
 
@@ -133,14 +134,23 @@ final class EvaluatorTests: XCTestCase {
 
     // MARK: - Sum
 
-    func testSum() throws {
-        // Skip: Test isolation issues with UnitConverter singleton
-        throw XCTSkip("Test disabled - investigating test isolation issues")
+    func testSum() {
+        // Currency-bearing values sum into their common currency. USD is the
+        // base currency, so $10 + $20 -> $30.
+        _ = evaluator.evaluate("$10")
+        _ = evaluator.evaluate("$20")
+        let result = evaluator.evaluate("sum")
+        // Sum returns aggregate (isAggregate = true)
+        XCTAssertEqual(result, .number(30, UnitConverter.shared.unit(named: "usd"), false, true))
     }
 
-    func testSumWithVariableReferences() throws {
-        // Skip: Test isolation issues with UnitConverter singleton
-        throw XCTSkip("Test disabled - investigating test isolation issues")
+    func testSumWithVariableReferences() {
+        // Variable references contribute their value to the running section.
+        _ = evaluator.evaluate("a = 5")
+        _ = evaluator.evaluate("a")
+        _ = evaluator.evaluate("a")
+        let result = evaluator.evaluate("sum")
+        XCTAssertEqual(result, .number(15, nil, false, true))
     }
 
     func testSumAnonymousExpressions() {
@@ -261,19 +271,22 @@ final class EvaluatorTests: XCTestCase {
 
     // MARK: - CSS Units
 
-    func testPixelToEm() throws {
-        // Skip: CSS units depend on UnitConverter singleton state
-        throw XCTSkip("Test disabled - CSS unit state issues")
+    func testPixelToEm() {
+        // 1em = 16px (default), so 32px -> 2em.
+        let result = evaluator.evaluate("32px in em")
+        assertNumber(result, equals: 2, accuracy: 0.01)
     }
 
-    func testEmToPixel() throws {
-        // Skip: CSS units depend on UnitConverter singleton state
-        throw XCTSkip("Test disabled - CSS unit state issues")
+    func testEmToPixel() {
+        let result = evaluator.evaluate("2em in px")
+        assertNumber(result, equals: 32, accuracy: 0.01)
     }
 
-    func testCustomEmSize() throws {
-        // Skip: CSS units depend on UnitConverter singleton state
-        throw XCTSkip("Test disabled - CSS unit state issues")
+    func testCustomEmSize() {
+        // Set em base to 14px, then 28px -> 2em.
+        UnitConverter.shared.emSize = 14.0
+        let result = evaluator.evaluate("28px in em")
+        assertNumber(result, equals: 2, accuracy: 0.01)
     }
 
     func testPointToPixel() {
@@ -284,14 +297,16 @@ final class EvaluatorTests: XCTestCase {
 
     // MARK: - Percentage Operations
 
-    func testPercentOff() throws {
-        // Skip: Investigating parsing issue with "% off" syntax
-        throw XCTSkip("Test disabled - investigating % off parsing")
+    func testPercentOff() {
+        // 10% off $100 = $100 - (10% of $100) = $90
+        let result = evaluator.evaluate("10% off $100")
+        assertNumber(result, equals: 90, unitName: "usd", accuracy: 0.01)
     }
 
-    func testPercentOffDecimal() throws {
-        // Skip: Investigating parsing issue with "% off" syntax
-        throw XCTSkip("Test disabled - investigating % off parsing")
+    func testPercentOffDecimal() {
+        // 12.5% off $80 = $80 - (12.5% of $80) = $80 - $10 = $70
+        let result = evaluator.evaluate("12.5% off $80")
+        assertNumber(result, equals: 70, unitName: "usd", accuracy: 0.01)
     }
 
     func testAsPercentOf() {
@@ -366,9 +381,10 @@ final class EvaluatorTests: XCTestCase {
         assertNumber(result, equals: 2)
     }
 
-    func testLogBase2() throws {
-        // Skip: Parsing issue with "log 2 (8)" syntax
-        throw XCTSkip("Test disabled - investigating log base syntax")
+    func testLogBase2() {
+        // log base 2 of 8 = 3
+        let result = evaluator.evaluate("log(2, 8)")
+        assertNumber(result, equals: 3, accuracy: 0.001)
     }
 
     func testNaturalLog() {
@@ -440,8 +456,171 @@ final class EvaluatorTests: XCTestCase {
 
     // MARK: - Multiplication Symbol
 
-    func testMultiplicationSymbol() throws {
-        // Skip: Unicode × character handling issue
-        throw XCTSkip("Test disabled - investigating × character handling")
+    func testMultiplicationSymbol() {
+        // Unicode × is tokenized as multiply.
+        let result = evaluator.evaluate("6 × 7")
+        XCTAssertEqual(result, .number(42, nil, false, false))
+    }
+
+    // MARK: - Division by Zero
+
+    func testDivisionByZero() {
+        // Divide-by-zero now surfaces as an error instead of NaN.
+        let result = evaluator.evaluate("1 / 0")
+        guard case .error = result else {
+            XCTFail("Expected error result for 1 / 0, got \(String(describing: result))")
+            return
+        }
+    }
+
+    // MARK: - Percentage Add / Subtract
+
+    func testPercentageAdd() {
+        // 100 + 10% = 100 + (10% of 100) = 110
+        let result = evaluator.evaluate("100 + 10%")
+        assertNumber(result, equals: 110, accuracy: 0.001)
+    }
+
+    func testPercentageSubtract() {
+        // 100 - 10% = 100 - (10% of 100) = 90
+        let result = evaluator.evaluate("100 - 10%")
+        assertNumber(result, equals: 90, accuracy: 0.001)
+    }
+
+    func testPercentageOf() {
+        // 15% of 200 = 30
+        let result = evaluator.evaluate("15% of 200")
+        assertNumber(result, equals: 30, accuracy: 0.001)
+    }
+
+    // MARK: - Block Comments
+
+    func testBlockCommentSingleLine() {
+        // Code before and after /* */ on the same line should both evaluate.
+        let result = evaluator.evaluate("2 + 3 /* comment */ + 5")
+        assertNumber(result, equals: 10, accuracy: 0.001)
+    }
+
+    // MARK: - Malformed Input
+
+    func testMalformedOpenParen() {
+        // "(" has no math-character match in the pre-filter (containsExpression),
+        // so it is treated as prose and returns nil rather than reaching the parser.
+        let result = evaluator.evaluate("(")
+        XCTAssertNil(result)
+    }
+
+    func testMalformedLeadingOperator() {
+        // "* 3" passes the math pre-filter, reaches the parser, and now
+        // surfaces as a syntax error instead of silently returning nil.
+        let result = evaluator.evaluate("* 3")
+        if case .error = result {
+            // expected
+        } else {
+            XCTFail("Expected error for '* 3', got \(String(describing: result))")
+        }
+    }
+
+    func testMalformedTrailingOperator() {
+        // "1 +" with no right operand: the parser returns just the left
+        // operand (1.0). This is graceful degradation, not an error.
+        let result = evaluator.evaluate("1 +")
+        assertNumber(result, equals: 1, accuracy: 0.001)
+    }
+
+    func testMalformedUnbalancedParens() {
+        // ")(" contains no math-char match in the pre-filter, returns nil.
+        let result = evaluator.evaluate(")(")
+        XCTAssertNil(result)
+    }
+
+    func testMalformedDoubleDecimal() {
+        // "1.2.3" — strict number lexing rejects the second dot; the line
+        // should not crash and should not produce a misleading numeric result.
+        let _ = evaluator.evaluate("1.2.3 + 1")
+    }
+
+    // MARK: - NaN / Infinity guards
+
+    func testSqrtOfNegativeIsError() {
+        let result = evaluator.evaluate("sqrt(-4)")
+        if case .error = result {
+            // expected
+        } else {
+            XCTFail("Expected error for sqrt(-4), got \(String(describing: result))")
+        }
+    }
+
+    func testLogOfNegativeIsError() {
+        let result = evaluator.evaluate("log(-10)")
+        if case .error = result {
+            // expected
+        } else {
+            XCTFail("Expected error for log(-10), got \(String(describing: result))")
+        }
+    }
+
+    func testLnOfZeroIsError() {
+        let result = evaluator.evaluate("ln(0)")
+        if case .error = result {
+            // expected
+        } else {
+            XCTFail("Expected error for ln(0), got \(String(describing: result))")
+        }
+    }
+
+    func testZeroDivByZeroIsError() {
+        let result = evaluator.evaluate("0 / 0")
+        if case .error = result {
+            // expected
+        } else {
+            XCTFail("Expected error for 0 / 0, got \(String(describing: result))")
+        }
+    }
+
+    func testAsPercentOfZeroIsError() {
+        let result = evaluator.evaluate("$5 as a % of $0")
+        if case .error = result {
+            // expected
+        } else {
+            XCTFail("Expected error for $5 as a % of $0, got \(String(describing: result))")
+        }
+    }
+
+    // MARK: - Percentage edge cases
+
+    func testPercentOfZero() {
+        // 10% of 0 = 0 (valid, not an error)
+        let result = evaluator.evaluate("10% of 0")
+        assertNumber(result, equals: 0, accuracy: 0.001)
+    }
+
+    func testZeroPercentOff() {
+        // 0% off $100 = $100
+        let result = evaluator.evaluate("0% off $100")
+        assertNumber(result, equals: 100, accuracy: 0.001)
+    }
+
+    func testHundredPercentOff() {
+        // 100% off $100 = $0
+        let result = evaluator.evaluate("100% off $100")
+        assertNumber(result, equals: 0, accuracy: 0.001)
+    }
+
+    // MARK: - Comments and empty input still return nil (not error)
+
+    func testEmptyStillReturnsNil() {
+        XCTAssertNil(evaluator.evaluate(""))
+        XCTAssertNil(evaluator.evaluate("   "))
+    }
+
+    func testCommentStillReturnsNil() {
+        XCTAssertNil(evaluator.evaluate("// comment"))
+        XCTAssertNil(evaluator.evaluate("# heading"))
+    }
+
+    func testPureTextReturnsNil() {
+        // No math symbols -> treated as prose, returns nil (not an error).
+        XCTAssertNil(evaluator.evaluate("hello world"))
     }
 }

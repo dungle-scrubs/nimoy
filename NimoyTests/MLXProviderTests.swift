@@ -2,17 +2,12 @@ import XCTest
 @testable import Nimoy
 
 final class MLXProviderTests: XCTestCase {
-    
-    func testCheckAvailability() {
-        let provider = MLXProvider.shared
-        let result = provider.checkAvailability()
-        
-        print("MLX Availability Check:")
-        print("  Available: \(result.available)")
-        print("  Path: \(result.path ?? "nil")")
-        print("  Error: \(result.error ?? "nil")")
-        
-        // This test documents the current state - it doesn't fail if MLX isn't installed
+
+    func testCheckAvailability() async {
+        // Availability depends on the host having mlx_lm installed; assert
+        // only the documented invariants rather than a hard true/false.
+        let result = MLXProvider.shared.checkAvailability()
+
         if result.available {
             XCTAssertNotNil(result.path, "Path should be set when available")
             XCTAssertNil(result.error, "Error should be nil when available")
@@ -21,31 +16,20 @@ final class MLXProviderTests: XCTestCase {
             XCTAssertNotNil(result.error, "Error should explain why not available")
         }
     }
-    
+
     func testMLXGeneration() async throws {
-        let provider = MLXProvider.shared
-        
         // Skip if MLX not available
-        guard provider.isAvailable else {
-            print("Skipping testMLXGeneration - MLX not available")
+        guard await MLXProvider.shared.isAvailable else {
             throw XCTSkip("MLX not available on this system")
         }
-        
-        let result = await provider.test()
-        
-        print("MLX Test Result:")
-        print("  Success: \(result.success)")
-        print("  Output: \(result.output)")
-        print("  Error: \(result.error ?? "nil")")
-        
+
+        let result = await MLXProvider.shared.test()
         XCTAssertTrue(result.success, "MLX test should succeed: \(result.error ?? "unknown error")")
         XCTAssertFalse(result.output.isEmpty, "MLX should return non-empty output")
     }
-    
-    func testExtractResponse() {
-        let provider = MLXProvider.shared
-        
-        // Test with typical mlx_lm output format
+
+    func testExtractResponseFromTypicalOutput() async {
+        // The response text sits between two "==========" markers.
         let typicalOutput = """
         Loading model from mlx-community/Qwen2.5-1.5B-Instruct-4bit
         ==========
@@ -54,30 +38,33 @@ final class MLXProviderTests: XCTestCase {
         Prompt: 10 tokens, 25.5 tokens-per-sec
         Generation: 1 tokens, 15.2 tokens-per-sec
         """
-        
-        // Use reflection to test private method
-        let mirror = Mirror(reflecting: provider)
-        
-        // We can't easily test private methods, so let's test via the complete method behavior
-        // For now, just verify the provider exists and has the expected interface
-        XCTAssertNotNil(MLXProvider.shared)
-        XCTAssertEqual(MLXProvider.defaultModel, "mlx-community/Qwen2.5-1.5B-Instruct-4bit")
+        let extracted = MLXProvider.shared.extractResponseForTesting(from: typicalOutput)
+        XCTAssertEqual(extracted, "4")
     }
-    
-    func testShellEnvironmentIncludesPyenv() {
-        // Verify that our PATH includes common locations
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
-        let expectedPaths = [
-            "\(homeDir)/.pyenv/shims",
-            "\(homeDir)/.pyenv/bin",
-            "/opt/homebrew/bin"
-        ]
-        
-        // The provider should include these paths - we verify by checking isAvailable
-        // doesn't crash and returns a boolean
-        let provider = MLXProvider.shared
-        let _ = provider.isAvailable  // Should not crash
-        
-        print("Expected PATH additions: \(expectedPaths)")
+
+    func testExtractResponseNoMarkers() async {
+        // No markers: fall back to trimmed raw output.
+        let output = "just some text\n"
+        let extracted = MLXProvider.shared.extractResponseForTesting(from: output)
+        XCTAssertEqual(extracted, "just some text")
+    }
+
+    func testExtractResponseEmptyBetweenMarkers() async {
+        let output = "==========\n\n=========="
+        let extracted = MLXProvider.shared.extractResponseForTesting(from: output)
+        XCTAssertEqual(extracted, "")
+    }
+
+    func testDefaultModelIsStable() {
+        // Pin the default model so model-selection regressions are caught.
+        XCTAssertEqual(
+            MLXProvider.defaultModel,
+            "mlx-community/Qwen2.5-1.5B-Instruct-4bit"
+        )
+    }
+
+    func testAvailabilityCheckDoesNotCrash() async {
+        // Smoke test: the async property returns a Bool without throwing.
+        let _: Bool = await MLXProvider.shared.isAvailable
     }
 }
