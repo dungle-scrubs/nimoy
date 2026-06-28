@@ -11,7 +11,7 @@ struct AppAction: Identifiable {
 
 struct ActionPalette: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @ObservedObject private var llmManager = LLMManager.shared
     @State private var searchText: String = ""
     @State private var selectedIndex: Int = 0
@@ -60,7 +60,7 @@ struct ActionPalette: View {
         // Add LLM provider options
         for provider in LLMProviderType.allCases {
             let isCurrent = provider == llmManager.providerType
-            let displayName = isCurrent ? "AI: \(provider.rawValue) ✓" : "AI: \(provider.rawValue)"
+            let displayName = isCurrent ? "AI: \(provider.displayName) ✓" : "AI: \(provider.displayName)"
             result.append(AppAction(name: displayName, shortcut: nil, icon: provider.icon) {
                 llmManager.providerType = provider
                 llmManager.saveSettings()

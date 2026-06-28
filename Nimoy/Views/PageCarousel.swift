@@ -9,10 +9,16 @@ struct PageCarousel: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
+                // Only render the current page and its immediate neighbors so
+                // off-screen pages (each owning a live NSTextView + timer +
+                // notification observer) don't stay in the view tree.
+                let visible = visibleIndices()
                 ForEach(Array(appState.pages.enumerated()), id: \.element.id) { index, page in
-                    PageView(page: binding(for: index))
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .offset(x: offsetForPage(at: index, in: geometry))
+                    if visible.contains(index) {
+                        PageView(page: binding(for: index))
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .offset(x: offsetForPage(at: index, in: geometry))
+                    }
                 }
             }
             .gesture(
@@ -28,6 +34,15 @@ struct PageCarousel: View {
             )
         }
         .clipped()
+    }
+
+    /// Indices to keep mounted: current ± 1.
+    private func visibleIndices() -> Set<Int> {
+        let current = appState.currentPageIndex
+        var indices: Set<Int> = [current]
+        if current > 0 { indices.insert(current - 1) }
+        if current < appState.pages.count - 1 { indices.insert(current + 1) }
+        return indices
     }
     
     private func binding(for index: Int) -> Binding<Page> {

@@ -20,3 +20,120 @@ jobs:
         id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Build, sign, notarize, and staple the .app, then attach it to the release.
+  # Gated on release-please having created a release so it only runs on cuts.
+  sign-and-notarize:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.release-please.outputs.version }}
+      TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Import signing certificate
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+        run: |
+          # Create a temporary keychain and import the Developer ID certificate.
+          KEYCHAIN=build.keychain
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$APPLE_DEVELOPER_ID_P12" | base64 --decode > certificate.p12
+          security import certificate.p12 -P "$APPLE_DEVELOPER_ID_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr '\n' ' ')
+
+      - name: Archive
+        env:
+          # These must be set in the Xcode project's Release config or via xcargs.
+          APPLE_DEVELOPER_TEAM_ID: ${{ secrets.APPLE_DEVELOPER_TEAM_ID }}
+        run: |
+          xcodebuild archive \
+            -project Nimoy.xcodeproj \
+            -scheme Nimoy \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -archivePath build/Nimoy.xcarchive \
+            CODE_SIGN_IDENTITY="Developer ID Application" \
+            DEVELOPMENT_TEAM="$APPLE_DEVELOPER_TEAM_ID"
+
+      - name: Export signed .app
+        run: |
+          mkdir -p build/export
+          cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>developer-id</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath build/Nimoy.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist build/ExportOptions.plist
+
+      - name: Notarize and staple
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_APP_PASSWORD: ${{ secrets.APPLE_ID_APP_PASSWORD }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ secrets.APPLE_DEVELOPER_TEAM_ID }}
+        run: |
+          cd build/export
+          ditto -c -k --keepParent Nimoy.app Nimoy.zip
+          xcrun notarytool submit Nimoy.zip \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_ID_APP_PASSWORD" \
+            --team-id "$APPLE_DEVELOPER_TEAM_ID" \
+            --wait
+          xcrun stapler staple Nimoy.app
+          # Verify
+          spctl -a -vvv -t exec Nimoy.app
+
+      - name: Zip for release
+        run: |
+          cd build/export
+          ditto -c -k --keepParent Nimoy.app "Nimoy-${VERSION}.zip"
+
+      - name: Compute sha256
+        id: sha
+        run: |
+          cd build/export
+          sha=$(shasum -a 256 "Nimoy-${VERSION}.zip" | awk '{print $1}')
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "$sha  Nimoy-${VERSION}.zip" > "Nimoy-${VERSION}.zip.sha256"
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          files: |
+            build/export/Nimoy-${{ env.VERSION }}.zip
+            build/export/Nimoy-${{ env.VERSION }}.zip.sha256
+
+      - name: Bump Homebrew cask
+        # Updates the cask's sha256/version if a cask tap is configured.
+        # Requires HOMEBREW_CASK_TAP (e.g. "dungle-scrubs/homebrew-nimoy") and
+        # a GitHub token with push access to that repo.
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_CASK_TOKEN }}
+          CASK_TAP: ${{ secrets.HOMEBREW_CASK_TAP }}
+          SHA256: ${{ steps.sha.outputs.sha256 }}
+        run: |
+          if [[ -z "$CASK_TAP" ]]; then
+            echo "HOMEBREW_CASK_TAP not set; skipping cask bump"
+            exit 0
+          fi
+          scripts/bump-cask.sh "$CASK_TAP" "$VERSION" "$SHA256"

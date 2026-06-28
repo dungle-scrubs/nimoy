@@ -1,11 +1,31 @@
 import Foundation
+import os.log
 
-class CryptoPriceCache {
+private let logger = Logger(subsystem: "com.nimoy.app", category: "CryptoPriceCache")
+
+/// Caches crypto spot prices.
+///
+/// Mutated on the main actor only (fetch completions hop to `DispatchQueue.main`
+/// before touching `prices`/`fetchingTokens`), and read only from the evaluator
+/// which runs on the main actor. `@MainActor` makes that invariant explicit and
+/// eliminates the previous `NSLock`. Pure lookups over immutable state
+/// (`isCrypto`/`getSymbol`) are `nonisolated` so they can be called from any
+/// context (e.g. the SyntaxHighlighter during NSTextView draw).
+@MainActor
+final class CryptoPriceCache {
     static let shared = CryptoPriceCache()
-    
-    private var prices: [String: Double] = [:]
+
+    /// Refresh window: re-fetch a token's price if it was fetched longer ago than this.
+    static let staleAfter: TimeInterval = 60
+
+    private struct PriceEntry {
+        let price: Double
+        let fetchedAt: Date
+    }
+
+    private var prices: [String: PriceEntry] = [:]
     private var fetchingTokens: Set<String> = []
-    
+
     // All supported tokens (top 50 by market cap)
     private let cryptoIds: [String: String] = [
         // Top 10
@@ -29,7 +49,7 @@ class CryptoPriceCache {
         "imx": "immutable-x", "grt": "the-graph", "sand": "the-sandbox", "mana": "decentraland",
         "axs": "axie-infinity", "ape": "apecoin"
     ]
-    
+
     private let symbols: [String: String] = [
         "btc": "₿", "eth": "Ξ", "usdt": "₮", "bnb": "BNB", "xrp": "XRP",
         "usdc": "USDC", "sol": "◎", "trx": "TRX", "doge": "Ð", "ada": "₳",
@@ -42,86 +62,100 @@ class CryptoPriceCache {
         "algo": "ALGO", "ftm": "FTM", "inj": "INJ", "sei": "SEI", "imx": "IMX",
         "grt": "GRT", "sand": "SAND", "mana": "MANA", "axs": "AXS", "ape": "APE"
     ]
-    
+
     private init() {}
-    
-    // MARK: - Public API
-    
-    func isCrypto(_ symbol: String) -> Bool {
+
+    // MARK: - Pure lookups (nonisolated, immutable state)
+
+    nonisolated func isCrypto(_ symbol: String) -> Bool {
         cryptoIds[symbol.lowercased()] != nil
     }
-    
-    func getSymbol(_ crypto: String) -> String {
+
+    nonisolated func getSymbol(_ crypto: String) -> String {
         symbols[crypto.lowercased()] ?? crypto.uppercased()
     }
-    
+
+    // MARK: - Main-actor state
+
     /// Returns true if we're currently fetching this token
     func isFetching(_ crypto: String) -> Bool {
         fetchingTokens.contains(crypto.lowercased())
     }
-    
-    /// Get price, returns nil if not cached (triggers fetch)
+
+    /// Get price, returns nil if not cached (triggers fetch). Stale entries are
+    /// re-fetched asynchronously but the stale value is returned immediately.
     func getPriceInUSD(_ crypto: String) -> Double? {
         let key = crypto.lowercased()
-        
-        // Return cached price if available
-        if let price = prices[key] {
-            return price
+
+        let entry = prices[key]
+        let alreadyFetching = fetchingTokens.contains(key)
+
+        // Return cached price if available and fresh.
+        if let entry {
+            if Date().timeIntervalSince(entry.fetchedAt) > Self.staleAfter, !alreadyFetching {
+                fetchToken(key)
+            }
+            return entry.price
         }
-        
+
         // Not cached - trigger fetch if not already fetching
-        if !fetchingTokens.contains(key) {
+        if !alreadyFetching {
             fetchToken(key)
         }
-        
+
         return nil
     }
-    
+
     func convertToUSD(amount: Double, crypto: String) -> Double? {
         guard let price = getPriceInUSD(crypto) else { return nil }
         return amount * price
     }
-    
+
     func convertFromUSD(usdAmount: Double, crypto: String) -> Double? {
         guard let price = getPriceInUSD(crypto), price > 0 else { return nil }
         return usdAmount / price
     }
-    
+
     // MARK: - Private
-    
+
     private func fetchToken(_ token: String) {
         guard let coinId = cryptoIds[token] else { return }
-        
-        fetchingTokens.insert(token)
-        
-        let urlString = "https://api.coingecko.com/api/v3/simple/price?ids=\(coinId)&vs_currencies=usd"
-        guard let url = URL(string: urlString) else { 
-            fetchingTokens.remove(token)
-            return 
+
+        if fetchingTokens.contains(token) {
+            return
         }
-        
+        fetchingTokens.insert(token)
+
+        let urlString = "https://api.coingecko.com/api/v3/simple/price?ids=\(coinId)&vs_currencies=usd"
+        guard let url = URL(string: urlString) else {
+            fetchingTokens.remove(token)
+            return
+        }
+
         URLSession.shared.dataTask(with: url) { [weak self] data, _, error in
-            defer {
-                DispatchQueue.main.async {
-                    self?.fetchingTokens.remove(token)
-                }
+            guard let data = data, error == nil else {
+                Task { @MainActor in self?.fetchingTokens.remove(token) }
+                return
             }
-            
-            guard let self = self, let data = data, error == nil else { return }
-            
+
             do {
                 if let json = try JSONSerialization.jsonObject(with: data) as? [String: [String: Double]],
                    let priceData = json[coinId],
-                   let usdPrice = priceData["usd"] {
-                    DispatchQueue.main.async {
-                        self.prices[token] = usdPrice
+                   let usdPrice = priceData["usd"]
+                {
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.prices[token] = PriceEntry(price: usdPrice, fetchedAt: Date())
                         // Post notification so UI can refresh
                         NotificationCenter.default.post(name: .cryptoPriceUpdated, object: token)
+                        self.fetchingTokens.remove(token)
                     }
+                    return
                 }
             } catch {
-                print("Failed to parse crypto price for \(token): \(error)")
+                logger.error("Failed to parse crypto price for \(token): \(error.localizedDescription)")
             }
+            Task { @MainActor in self?.fetchingTokens.remove(token) }
         }.resume()
     }
 }

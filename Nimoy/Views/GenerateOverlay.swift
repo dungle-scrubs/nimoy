@@ -2,11 +2,12 @@ import SwiftUI
 
 struct GenerateOverlay: View {
     @Binding var isPresented: Bool
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @ObservedObject private var llmManager = LLMManager.shared
     @State private var description: String = ""
     @State private var isGenerating: Bool = false
     @State private var error: String? = nil
+    @State private var groqAPIKey: String = ""
     @FocusState private var isTextFieldFocused: Bool
     
     var onGenerate: (String) -> Void
@@ -127,12 +128,28 @@ struct GenerateOverlay: View {
                         Text("Fast, requires free API key from groq.com")
                             .font(.caption)
                             .foregroundColor(themeManager.currentTheme.secondaryTextSwiftUI)
-                        Text("defaults write com.nimoy.app groq_api_key \"your-key\"")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(themeManager.currentTheme.resultSwiftUI)
-                            .padding(6)
-                            .background(themeManager.currentTheme.backgroundSwiftUI.opacity(0.5))
-                            .cornerRadius(4)
+                        HStack(spacing: 6) {
+                            SecureField("Paste Groq API key", text: $groqAPIKey)
+                                .font(.system(size: 12, design: .monospaced))
+                                .textFieldStyle(.plain)
+                                .padding(6)
+                                .background(themeManager.currentTheme.backgroundSwiftUI.opacity(0.5))
+                                .cornerRadius(4)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(themeManager.currentTheme.secondaryTextSwiftUI.opacity(0.3), lineWidth: 1)
+                                )
+                            Button("Save") {
+                                Task { await GroqService.shared.setAPIKey(groqAPIKey) }
+                                groqAPIKey = ""
+                                llmManager.checkAvailability()
+                            }
+                            .disabled(groqAPIKey.isEmpty)
+                            .font(.caption)
+                        }
+                        Text("Stored in the macOS Keychain.")
+                            .font(.caption2)
+                            .foregroundColor(themeManager.currentTheme.secondaryTextSwiftUI)
                     }
                 }
             }
@@ -201,7 +218,7 @@ struct GenerateOverlay: View {
                 // Show current provider
                 HStack(spacing: 4) {
                     Image(systemName: llmManager.providerType.icon)
-                    Text(llmManager.providerType.rawValue)
+                    Text(llmManager.providerType.displayName)
                 }
                 .font(.caption)
                 .foregroundColor(themeManager.currentTheme.secondaryTextSwiftUI)

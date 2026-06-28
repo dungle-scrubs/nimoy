@@ -23,6 +23,14 @@ enum BinaryOperator: Equatable {
     case percentageSubtract // 100 - 10% means 100 - (10% of 100)
 }
 
+/// Error raised when the parser consumes tokens but cannot form a complete
+/// expression (e.g. `"5 +"`, `"("`, `"* 3"`). Distinct from "no input at all",
+/// which yields `nil` so the evaluator can treat the line as blank.
+struct ParseError: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
 class Parser {
     private var tokens: [Token]
     private var index: Int = 0
@@ -50,6 +58,26 @@ class Parser {
     
     func parse() -> ASTNode? {
         let result = parseAssignment()
+        return result
+    }
+
+    /// Parse, distinguishing three outcomes:
+    /// - returns `nil` when the input contained no expression tokens at all
+    ///   (blank or comment-only), so callers can treat it as "no result"
+    /// - throws `ParseError` when tokens were present but malformed
+    /// - returns a node on success
+    func parseStrict() throws -> ASTNode? {
+        // If there is nothing but EOF, treat as empty (nil), not an error.
+        if tokens.allSatisfy({ $0 == .eof }) || tokens.isEmpty {
+            return nil
+        }
+        guard let result = parseAssignment() else {
+            throw ParseError("Syntax error")
+        }
+        // A trailing operator / dangling token also means malformed.
+        if currentToken != .eof {
+            throw ParseError("Unexpected token")
+        }
         return result
     }
     
@@ -295,6 +323,11 @@ class Parser {
         if case .leftParen = currentToken {
             advance()
             if let arg = parseExpression() {
+                // Two-argument function: log(base, value)
+                if consume(.comma), let arg2 = parseExpression() {
+                    _ = consume(.rightParen)
+                    return .functionCall2(name, arg, arg2)
+                }
                 _ = consume(.rightParen)
                 return .functionCall(name, arg)
             }

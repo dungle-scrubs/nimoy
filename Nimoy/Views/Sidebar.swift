@@ -2,7 +2,7 @@ import SwiftUI
 
 struct Sidebar: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @State private var hoveredPageId: UUID?
 
     var isFloating: Bool = false

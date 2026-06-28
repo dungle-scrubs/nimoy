@@ -1,19 +1,20 @@
 @testable import Nimoy
 import XCTest
 
-/// Debug tests - only uncomment when debugging
-final class DebugTest: XCTestCase {}
-
 @MainActor
 final class AppStateBehaviorTests: XCTestCase {
     private var appState: AppState!
+    private var tempDir: URL!
 
     override func setUp() async throws {
-        appState = AppState()
+        tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nimoy-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        appState = AppState(storageDirectory: tempDir)
     }
 
     override func tearDown() async throws {
         appState = nil
+        try? FileManager.default.removeItem(at: tempDir)
     }
 
     func testDeletePageBeforeCurrentKeepsSameSelectedPage() {
@@ -43,11 +44,7 @@ final class AppStateBehaviorTests: XCTestCase {
 
         XCTAssertEqual(createdPage.title, title)
 
-        let reloadedState = AppState()
+        let reloadedState = AppState(storageDirectory: tempDir)
         XCTAssertTrue(reloadedState.pages.contains { $0.id == createdPage.id && $0.title == title })
-
-        if let index = reloadedState.pages.firstIndex(where: { $0.id == createdPage.id }) {
-            reloadedState.deletePage(at: index)
-        }
     }
 }

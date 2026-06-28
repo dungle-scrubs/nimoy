@@ -4,7 +4,8 @@ import SwiftUI
 /// Pure SwiftUI content - window is managed by AppDelegate
 struct MainWindowContent: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
+    @State private var rateStaleness: String?
 
     private let sidebarWidth: CGFloat = 220
     private let floatingThreshold: CGFloat = 600
@@ -103,26 +104,35 @@ struct MainWindowContent: View {
                         .shadow(color: isFloating ? .black.opacity(0.2) : .clear, radius: 10, x: 5, y: 0)
                         .transition(.move(edge: .leading))
                 }
+
+                // Rate-staleness indicator (bottom-left, unobtrusive)
+                if let rateStaleness {
+                    Text(rateStaleness)
+                        .font(.system(size: 10))
+                        .foregroundColor(themeManager.currentTheme.secondaryTextSwiftUI.opacity(0.5))
+                        .padding(.leading, (appState.showSidebar && !isFloating) ? sidebarWidth + 8 : 8)
+                        .padding(.bottom, 4)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .allowsHitTesting(false)
+                }
             }
         }
         .frame(minWidth: 480, minHeight: 300)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
-    }
-}
-
-struct MainWindow: View {
-    @EnvironmentObject var appState: AppState
-
-    var body: some View {
-        MainWindowContent()
-            .environmentObject(appState)
+        .task(id: "rate-staleness") {
+            // Periodically refresh the staleness label.
+            while !Task.isCancelled {
+                rateStaleness = CurrencyRateCache.shared.stalenessDescription
+                try? await Task.sleep(nanoseconds: 30_000_000_000) // 30s
+            }
+        }
     }
 }
 
 struct SidebarPlusButton: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @State private var isHovered = false
 
     var body: some View {
@@ -142,7 +152,7 @@ struct SidebarPlusButton: View {
 
 struct DrawerToggleButton: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @State private var isHovered = false
 
     var body: some View {
@@ -164,7 +174,7 @@ struct DrawerToggleButton: View {
 
 struct ContentToolbarButtons: View {
     @ObservedObject var appState: AppState
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @State private var hoveredButton: String?
 
     var body: some View {
