@@ -1,4 +1,7 @@
 import Foundation
+import os.log
+
+private let logger = Logger(subsystem: "com.nimoy.app", category: "GroqService")
 
 /// Service for LLM-powered autocomplete using Groq API
 actor GroqService {
@@ -6,25 +9,39 @@ actor GroqService {
     
     private let baseURL = "https://api.groq.com/openai/v1/chat/completions"
     private let model = "llama-3.1-8b-instant"
-    
-    private static let apiKeyKey = "groq_api_key"
-    
+
+    /// Keychain account name for the Groq API key.
+    static let apiKeyAccount = "groq_api_key"
+
     private init() {}
-    
-    /// Get API key (checks environment first, then UserDefaults)
+
+    /// Get API key (checks environment first, then Keychain).
+    /// UserDefaults is no longer used for secrets: it is a plaintext plist
+    /// readable by any process. Keys are migrated transparently on first read.
     private var apiKey: String {
         if let envKey = ProcessInfo.processInfo.environment["GROQ_API_KEY"], !envKey.isEmpty {
             return envKey
         }
-        if let storedKey = UserDefaults.standard.string(forKey: Self.apiKeyKey), !storedKey.isEmpty {
-            return storedKey
+        if let keychainKey = KeychainStore.get(Self.apiKeyAccount), !keychainKey.isEmpty {
+            return keychainKey
+        }
+        // One-time migration from the legacy UserDefaults plaintext slot.
+        if let legacy = UserDefaults.standard.string(forKey: Self.apiKeyAccount), !legacy.isEmpty {
+            KeychainStore.set(legacy, for: Self.apiKeyAccount)
+            UserDefaults.standard.removeObject(forKey: Self.apiKeyAccount)
+            return legacy
         }
         return ""
     }
-    
-    /// Set the API key (persists to UserDefaults)
+
+    /// Set the API key (persists to Keychain).
     func setAPIKey(_ key: String) {
-        UserDefaults.standard.set(key, forKey: Self.apiKeyKey)
+        KeychainStore.set(key, for: Self.apiKeyAccount)
+    }
+
+    /// Clear the stored API key from Keychain.
+    func clearAPIKey() {
+        KeychainStore.delete(Self.apiKeyAccount)
     }
     
     /// Check if API key is configured
@@ -44,7 +61,7 @@ actor GroqService {
     /// - Returns: A suggested completion, or nil if none
     func autocomplete(input: String, context: String) async -> String? {
         guard !apiKey.isEmpty else {
-            print("GroqService: No API key configured")
+            logger.info("No API key configured")
             return nil
         }
         
@@ -107,17 +124,20 @@ actor GroqService {
             
             return completion
         } catch {
-            print("GroqService error: \(error)")
+            logger.error("GroqService error: \(error.localizedDescription)")
             return nil
         }
     }
     
-    private func sendRequest(_ request: GroqRequest) async throws -> GroqResponse {
-        var urlRequest = URLRequest(url: URL(string: baseURL)!)
+    private func sendRequest(_ request: GroqRequest, timeout: TimeInterval = 5) async throws -> GroqResponse {
+        guard let url = URL(string: baseURL) else {
+            throw GroqError.invalidEndpoint
+        }
+        var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlRequest.timeoutInterval = 5 // Fast timeout for autocomplete
+        urlRequest.timeoutInterval = timeout
         
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -125,9 +145,11 @@ actor GroqService {
         
         let (data, response) = try await URLSession.shared.data(for: urlRequest)
         
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
+        guard let httpResponse = response as? HTTPURLResponse else {
             throw GroqError.requestFailed
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw GroqError.from(statusCode: httpResponse.statusCode)
         }
         
         let decoder = JSONDecoder()
@@ -161,6 +183,23 @@ struct GroqChoice: Decodable {
 enum GroqError: Error, LocalizedError {
     case requestFailed
     case noAPIKey
+    case invalidEndpoint
+    case rateLimited
+    case unauthorized
+    case serverError(Int)
+    
+    static func from(statusCode: Int) -> GroqError {
+        switch statusCode {
+        case 401, 403:
+            return .unauthorized
+        case 429:
+            return .rateLimited
+        case 500...599:
+            return .serverError(statusCode)
+        default:
+            return .requestFailed
+        }
+    }
     
     var errorDescription: String? {
         switch self {
@@ -168,6 +207,14 @@ enum GroqError: Error, LocalizedError {
             return "API request failed"
         case .noAPIKey:
             return "No Groq API key configured. Set GROQ_API_KEY environment variable or add to settings."
+        case .invalidEndpoint:
+            return "Invalid API endpoint"
+        case .rateLimited:
+            return "Rate limit reached. Please wait and try again."
+        case .unauthorized:
+            return "Invalid or expired API key. Recheck your Groq API key."
+        case .serverError(let code):
+            return "Groq server error (\(code)). Try again later."
         }
     }
 }
@@ -228,7 +275,8 @@ extension GroqService {
             temperature: 0.3
         )
         
-        let response = try await sendRequest(request)
+        // Larger model needs a longer timeout than autocomplete.
+        let response = try await sendRequest(request, timeout: 30)
         var result = response.choices.first?.message.content ?? ""
         
         // Clean up markdown code fences if present
