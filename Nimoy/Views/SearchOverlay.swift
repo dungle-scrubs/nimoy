@@ -3,7 +3,7 @@ import SwiftUI
 
 struct SearchOverlay: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @State private var searchText = ""
     @State private var selectedIndex = 0
     @FocusState private var isSearchFocused: Bool
