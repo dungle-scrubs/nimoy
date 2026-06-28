@@ -13,17 +13,26 @@ protocol LLMProvider {
         temperature: Double
     ) async throws -> String
     
-    var isAvailable: Bool { get }
+    var isAvailable: Bool { get async }
 }
 
 // MARK: - Provider Type
 
 enum LLMProviderType: String, CaseIterable, Codable {
-    case none = "None"
-    case mlx = "Local (MLX)"
-    case ollama = "Local (Ollama)"
-    case groq = "Cloud (Groq)"
-    
+    case none
+    case mlx
+    case ollama
+    case groq
+
+    var displayName: String {
+        switch self {
+        case .none: return "None"
+        case .mlx: return "Local (MLX)"
+        case .ollama: return "Local (Ollama)"
+        case .groq: return "Cloud (Groq)"
+        }
+    }
+
     var icon: String {
         switch self {
         case .none: return "keyboard"
@@ -32,13 +41,27 @@ enum LLMProviderType: String, CaseIterable, Codable {
         case .groq: return "cloud"
         }
     }
-    
+
     var description: String {
         switch self {
         case .none: return "Type manually, no AI features"
         case .mlx: return "Apple native, ~1GB RAM (recommended for M-series)"
         case .ollama: return "Private, runs on your Mac (~1.2GB RAM)"
         case .groq: return "Fast cloud AI, requires API key"
+        }
+    }
+}
+
+private extension LLMProviderType {
+    /// Maps legacy display-string rawValues ("None", "Local (MLX)", etc.) to
+    /// the stable enum case, so existing user settings keep working.
+    static func from(legacyRawValue value: String) -> LLMProviderType? {
+        switch value {
+        case "none", "None": return .none
+        case "mlx", "Local (MLX)": return .mlx
+        case "ollama", "Local (Ollama)": return .ollama
+        case "groq", "Cloud (Groq)": return .groq
+        default: return nil
         }
     }
 }
@@ -56,22 +79,20 @@ class OllamaProvider: LLMProvider {
     }
     
     var isAvailable: Bool {
-        let semaphore = DispatchSemaphore(value: 0)
-        var available = false
-        
+        get async { await checkAvailability() }
+    }
+
+    /// Non-blocking availability check.
+    func checkAvailability() async -> Bool {
         guard let url = URL(string: "\(endpoint)/api/tags") else { return false }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 1
-        
-        URLSession.shared.dataTask(with: request) { _, response, _ in
-            if let http = response as? HTTPURLResponse, http.statusCode == 200 {
-                available = true
-            }
-            semaphore.signal()
-        }.resume()
-        
-        _ = semaphore.wait(timeout: .now() + 1.5)
-        return available
+        request.timeoutInterval = 1.5
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            return (response as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
     }
     
     func hasModel(_ model: String) async -> Bool {
@@ -174,7 +195,7 @@ class LLMManager: ObservableObject {
     
     func loadSettings() {
         if let saved = UserDefaults.standard.string(forKey: "llm_provider"),
-           let type = LLMProviderType(rawValue: saved) {
+           let type = LLMProviderType(rawValue: saved) ?? LLMProviderType.from(legacyRawValue: saved) {
             providerType = type
         }
     }
@@ -186,8 +207,8 @@ class LLMManager: ObservableObject {
     func checkAvailability() {
         Task {
             let groq = await GroqService.shared.hasAPIKey
-            let ollama = OllamaProvider.shared.isAvailable
-            let mlx = MLXProvider.shared.isAvailable
+            let ollama = await OllamaProvider.shared.checkAvailability()
+            let mlx = await MLXProvider.shared.isAvailable
             
             await MainActor.run {
                 groqAvailable = groq
