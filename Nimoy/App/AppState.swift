@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 class AppState: ObservableObject {
@@ -30,9 +31,20 @@ class AppState: ObservableObject {
 
     private let lastPageKey = "lastOpenedPageId"
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        storageURL = appSupport.appendingPathComponent("Nimoy", isDirectory: true)
+    /// Testing initializer: use a custom storage directory for test isolation.
+    init(storageDirectory: URL? = nil) {
+        if let storageDirectory {
+            storageURL = storageDirectory
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            guard let appSupport else {
+                storageURL = FileManager.default.temporaryDirectory.appendingPathComponent("Nimoy", isDirectory: true)
+                loadPages()
+                if pages.isEmpty { createNewPage() }
+                return
+            }
+            storageURL = appSupport.appendingPathComponent("Nimoy", isDirectory: true)
+        }
 
         try? FileManager.default.createDirectory(at: storageURL, withIntermediateDirectories: true)
 
@@ -134,55 +146,17 @@ class AppState: ObservableObject {
 
     func exportCurrentPage() {
         guard let page = currentPage else { return }
-
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.plainText]
-        savePanel.nameFieldStringValue = "\(page.title).txt"
-        savePanel.title = "Export Page"
-
-        savePanel.begin { response in
-            if response == .OK, let url = savePanel.url {
-                try? page.content.write(to: url, atomically: true, encoding: .utf8)
-            }
-        }
+        ExportService.shared.exportPageAsText(page)
     }
 
     func exportToExcel() {
         guard let page = currentPage else { return }
-
-        // Evaluate the content to get results
-        let evaluator = Evaluator()
-        let lines = page.content.components(separatedBy: "\n")
-        let results = lines.enumerated().map { index, line in
-            LineResult(lineNumber: index + 1, input: line, result: evaluator.evaluate(line))
-        }
-
-        // Generate Excel file
-        guard let tempURL = ExcelExporter.export(content: page.content, results: results) else {
-            return
-        }
-
-        // Show save panel
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.init(filenameExtension: "xlsx")!]
-        savePanel.nameFieldStringValue = "\(page.title).xlsx"
-        savePanel.title = "Export to Excel"
-
-        savePanel.begin { response in
-            if response == .OK, let destURL = savePanel.url {
-                try? FileManager.default.removeItem(at: destURL)
-                try? FileManager.default.moveItem(at: tempURL, to: destURL)
-            } else {
-                // Clean up temp file
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
+        ExportService.shared.exportPageAsExcel(page)
     }
 
     func copyCurrentPageToClipboard() {
         guard let page = currentPage else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(page.content, forType: .string)
+        ExportService.shared.copyPageToClipboard(page)
     }
 
     // MARK: - Persistence
