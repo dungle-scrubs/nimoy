@@ -9,24 +9,19 @@ class MLXProvider: LLMProvider {
     static let defaultModel = "mlx-community/Qwen2.5-1.5B-Instruct-4bit"
 
     var isAvailable: Bool {
-        let result = checkAvailability()
-        logger.info("MLX isAvailable check: \(result.available), path: \(result.path ?? "not found")")
-        return result.available
+        get async {
+            let result = await Task.detached { self.checkAvailability() }.value
+            logger.info("MLX isAvailable check: \(result.available), path: \(result.path ?? "not found")")
+            return result.available
+        }
     }
 
     /// Check availability with detailed info
     func checkAvailability() -> (available: Bool, path: String?, error: String?) {
-        do {
-            let (stdout, stderr, exitCode) = try shellOutputWithDetails("which mlx_lm.generate")
-            let path = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if exitCode == 0, !path.isEmpty {
-                return (true, path, nil)
-            } else {
-                return (false, nil, stderr.isEmpty ? "mlx_lm.generate not found in PATH" : stderr)
-            }
-        } catch {
-            return (false, nil, error.localizedDescription)
+        guard let path = resolveMLXExecutable() else {
+            return (false, nil, "mlx_lm.generate not found in PATH. Install with: pip install mlx-lm")
         }
+        return (true, path, nil)
     }
 
     /// Test the MLX provider with a simple prompt
@@ -83,16 +78,22 @@ class MLXProvider: LLMProvider {
 
         logger.info("Wrote prompt to temp file: \(tempFile.path)")
 
-        let command = """
-        mlx_lm.generate --model "\(model)" --prompt "$(cat '\(tempFile.path)')" --max-tokens \(maxTokens)
-        """
+        // Pass arguments as a proper argv array — no shell interpolation — so a
+        // malicious mlx_model value cannot inject into the command.
+        // Note: Process.arguments are the args *after* the executable; the
+        // executable name is NOT included (unlike exec/argv convention).
+        let arguments = [
+            "--model", model,
+            "--prompt", fullPrompt,
+            "--max-tokens", String(maxTokens),
+        ]
 
-        logger.info("Executing command: mlx_lm.generate --model \"\(model)\" --max-tokens \(maxTokens)")
+        logger.info("Executing mlx_lm.generate --model \"\(model)\" --max-tokens \(maxTokens)")
 
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global().async {
                 do {
-                    let (stdout, stderr, exitCode) = try self.shellOutputWithDetails(command)
+                    let (stdout, stderr, exitCode) = try self.runMLX(arguments: arguments)
 
                     logger
                         .info(
@@ -139,6 +140,12 @@ class MLXProvider: LLMProvider {
         }
     }
 
+    /// Testing shim for the private `extractResponse`. Mirrors its behavior so
+    /// the marker-extraction logic can be unit-tested without running a model.
+    func extractResponseForTesting(from output: String) -> String {
+        extractResponse(from: output)
+    }
+
     /// Extract response text from mlx_lm output (between ========== markers)
     private func extractResponse(from output: String) -> String {
         let marker = "=========="
@@ -172,15 +179,46 @@ class MLXProvider: LLMProvider {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func shellOutputWithDetails(_ command: String) throws -> (stdout: String, stderr: String, exitCode: Int32) {
+    /// Resolve the `mlx_lm.generate` executable path (no shell). Used to set
+    /// `launchPath` directly so arguments are never passed through a shell.
+    private func resolveMLXExecutable() -> String? {
+        // Honor a configured override first.
+        if let configured = ProcessInfo.processInfo.environment["MLX_LM_GENERATE"],
+           FileManager.default.isExecutableFile(atPath: configured)
+        {
+            return configured
+        }
+
+        let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "/opt/homebrew/bin/mlx_lm.generate",
+            "/usr/local/bin/mlx_lm.generate",
+            "\(homeDir)/.pyenv/shims/mlx_lm.generate",
+            "\(homeDir)/.pyenv/bin/mlx_lm.generate",
+            "\(homeDir)/.local/bin/mlx_lm.generate",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Run `mlx_lm.generate` with the given argv, returning stdout/stderr/exit.
+    /// Arguments are passed as a real argv array — never a shell string — so
+    /// user-controlled values (e.g. the model name) cannot inject commands.
+    private func runMLX(arguments: [String]) throws -> (stdout: String, stderr: String, exitCode: Int32) {
+        guard let executable = resolveMLXExecutable() else {
+            throw MLXError.commandFailed(
+                exitCode: 127,
+                stderr: "mlx_lm.generate not found in PATH. Install with: pip install mlx-lm"
+            )
+        }
+
         let task = Process()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
 
         task.standardOutput = stdoutPipe
         task.standardError = stderrPipe
-        task.arguments = ["-c", command]
-        task.launchPath = "/bin/zsh"
+        task.arguments = arguments
+        task.executableURL = URL(fileURLWithPath: executable)
 
         // Build environment with common paths for pyenv, homebrew, etc.
         var env = ProcessInfo.processInfo.environment
@@ -196,7 +234,7 @@ class MLXProvider: LLMProvider {
         env["PATH"] = additionalPaths.joined(separator: ":") + ":" + currentPath
         task.environment = env
 
-        logger.debug("Shell PATH: \(env["PATH"] ?? "nil")")
+        logger.debug("Executable: \(executable), PATH: \(env["PATH"] ?? "nil")")
 
         let readGroup = DispatchGroup()
         var stdoutData = Data()
