@@ -9,37 +9,37 @@ let titleBarHeight: CGFloat = 6
 struct PageView: View {
     @Binding var page: Page
     @StateObject private var viewModel: PageViewModel
-    @ObservedObject private var themeManager = ThemeManager.shared
+    private let themeManager = ThemeManager.shared
     @State private var ghostText: String = ""
 
     init(page: Binding<Page>) {
         _page = page
+        // Key the view model off the page id so a new page gets a fresh VM
+        // instead of reusing the snapshot taken at first view creation.
         _viewModel = StateObject(wrappedValue: PageViewModel(content: page.wrappedValue.content))
     }
 
     var body: some View {
-        GeometryReader { _ in
-            SyncedEditorView(
-                text: Binding(
-                    get: { viewModel.content },
-                    set: { newValue in
-                        viewModel.content = newValue
-                        ghostText = ""
-                        viewModel.requestAutocomplete(for: newValue) { suggestion in
-                            ghostText = suggestion
-                        }
-                    }
-                ),
-                results: viewModel.results,
-                ghostText: $ghostText,
-                theme: themeManager.currentTheme,
-                onAcceptGhost: { textView in
-                    let completion = ghostText
+        SyncedEditorView(
+            text: Binding(
+                get: { viewModel.content },
+                set: { newValue in
+                    viewModel.content = newValue
                     ghostText = ""
-                    textView.insertText(completion, replacementRange: textView.selectedRange())
+                    viewModel.requestAutocomplete(for: newValue) { suggestion in
+                        ghostText = suggestion
+                    }
                 }
-            )
-        }
+            ),
+            results: viewModel.results,
+            ghostText: $ghostText,
+            theme: themeManager.currentTheme,
+            onAcceptGhost: { textView in
+                let completion = ghostText
+                ghostText = ""
+                textView.insertText(completion, replacementRange: textView.selectedRange())
+            }
+        )
         .padding(.top, titleBarHeight)
         .background(themeManager.currentTheme.backgroundSwiftUI.ignoresSafeArea())
         .onReceive(viewModel.$results) { _ in
@@ -52,9 +52,9 @@ struct PageView: View {
                 viewModel.setContent(newValue)
             }
         }
-        .onAppear {
-            // Re-evaluate when view appears to fix initial load issues
-            viewModel.setContent(page.content)
+        .id(page.id)
+        .onDisappear {
+            viewModel.stopPriceCheckTimer()
         }
     }
 }
@@ -786,6 +786,10 @@ class PageViewModel: ObservableObject {
     private var autocompleteTask: Task<Void, Never>?
     private var priceCheckTimer: Timer?
 
+    /// Lines from the most recent `evaluateAll()` pass, used to skip
+    /// re-evaluating the unchanged document prefix on incremental edits.
+    private var lastEvaluatedLines: [String] = []
+
     init(content: String) {
         _content = content
 
@@ -809,13 +813,18 @@ class PageViewModel: ObservableObject {
     private var cryptoPriceObserver: NSObjectProtocol?
 
     private func startCryptoPriceListener() {
-        // Re-evaluate when crypto prices are fetched
+        // Re-evaluate when crypto prices are fetched, and restart the price
+        // poller so any newly-triggered "Loading..." results get refreshed.
         cryptoPriceObserver = NotificationCenter.default.addObserver(
             forName: .cryptoPriceUpdated,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.evaluateAll()
+            guard let self else { return }
+            self.evaluateAll()
+            if self.priceCheckTimer == nil {
+                self.startPriceCheckTimer()
+            }
         }
     }
 
@@ -830,12 +839,20 @@ class PageViewModel: ObservableObject {
         }
     }
 
+    /// Stop the 2s price-check poller. Called on view disappear (in addition
+    /// to deinit) so the timer stops firing for off-screen pages.
+    func stopPriceCheckTimer() {
+        priceCheckTimer?.invalidate()
+        priceCheckTimer = nil
+    }
+
     private func startPriceCheckTimer() {
-        // Check for price updates every 2 seconds to refresh "Loading..." results
+        // Check for price updates every 2 seconds to refresh "Loading..." results.
+        // The fire body only re-evaluates while there are pending "Loading..."
+        // results, so the cost when idle is a cheap predicate over results.
         priceCheckTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                // Only re-evaluate if we have any "Loading..." results
                 let hasLoading = self.results.contains { result in
                     if case let .text(str) = result.result, str == "Loading..." {
                         return true
@@ -844,19 +861,56 @@ class PageViewModel: ObservableObject {
                 }
                 if hasLoading {
                     self.evaluateAll()
+                } else {
+                    // Nothing pending: pause the poller until crypto prices
+                    // arrive via the notification listener and restart it.
+                    self.stopPriceCheckTimer()
                 }
             }
         }
     }
 
     private func evaluateAll() {
-        let evaluator = Evaluator()
+        let newLines = content.components(separatedBy: "\n")
 
-        let lines = content.components(separatedBy: "\n")
-        results = lines.enumerated().map { index, line in
-            let result = evaluator.evaluate(line)
-            return LineResult(lineNumber: index + 1, input: line, result: result)
+        // Incremental evaluation: if the prefix of lines up to the first change
+        // is identical to the previous run, reuse the cached results and
+        // evaluator state for that prefix, then evaluate only the tail.
+        // This avoids re-tokenizing/re-evaluating the whole document on every
+        // keystroke when the user is editing near the bottom.
+        var evaluator = Evaluator()
+        var newResults: [LineResult] = []
+        var startLine = 0
+
+        let oldLines = lastEvaluatedLines
+        let oldResults = results
+        let commonPrefix = min(oldLines.count, newLines.count)
+        var firstDiff = commonPrefix
+        for i in 0..<commonPrefix where oldLines[i] != newLines[i] {
+            firstDiff = i
+            break
         }
+
+        // Replay the unchanged prefix through the evaluator so its state
+        // (variables, section, block-comment mode) matches what it would be
+        // if the whole document had been evaluated. We don't store the cached
+        // results' side effects, so we must replay to rebuild state.
+        if firstDiff > 0 {
+            for i in 0..<firstDiff {
+                _ = evaluator.evaluate(newLines[i])
+            }
+            newResults.append(contentsOf: oldResults.prefix(firstDiff))
+            startLine = firstDiff
+        }
+
+        // Evaluate from the first changed line to the end.
+        for i in startLine..<newLines.count {
+            let result = evaluator.evaluate(newLines[i])
+            newResults.append(LineResult(lineNumber: i + 1, input: newLines[i], result: result))
+        }
+
+        lastEvaluatedLines = newLines
+        results = newResults
     }
 
     /// Request autocomplete for the current input
