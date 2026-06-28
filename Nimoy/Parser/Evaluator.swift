@@ -1,5 +1,30 @@
 import Foundation
 
+// Pre-compiled regexes used by the evaluator. Patterns are compile-time
+// constants, so a single try! at static-init time is safe and removes the
+// per-keystroke recompile cost of building these inside evaluate().
+private enum EvalRegex {
+    static let reversePercentage = try! NSRegularExpression(
+        pattern: #"^(\d+(?:\.\d+)?)\s*%\s+of\s+what\s+is\s+(.+)$"#,
+        options: .caseInsensitive
+    )
+    static let xAsMultiply = try! NSRegularExpression(pattern: #"(\d)\s+x\s+(\d)"#, options: .caseInsensitive)
+    static let forPhrase = try! NSRegularExpression(
+        pattern: #"\s+for\s+[a-zA-Z][a-zA-Z\s]*?(?=\s*[+\-*/]|\s*$)"#,
+        options: .caseInsensitive
+    )
+    static let onPhrase = try! NSRegularExpression(
+        pattern: #"\s+on\s+[a-zA-Z][a-zA-Z\s]*?(?=\s*[+\-*/]|\s*$)"#,
+        options: .caseInsensitive
+    )
+    static let fromPhrase = try! NSRegularExpression(
+        pattern: #"\s+from\s+[a-zA-Z][a-zA-Z\s]*?(?=\s*[+\-*/]|\s*$)"#,
+        options: .caseInsensitive
+    )
+    static let spaces = try! NSRegularExpression(pattern: #"\s+"#, options: [])
+    static let math = try! NSRegularExpression(pattern: "[0-9$€£¥฿+\\-*/^%=]", options: [])
+}
+
 struct Value: Equatable {
     var number: Double
     var unit: Unit?
@@ -29,6 +54,7 @@ struct Value: Equatable {
     }
 }
 
+@MainActor
 class Evaluator {
     private var variables: [String: Value] = [:]
     private var sectionValues: [Value] = [] // All numeric results in current section
@@ -178,7 +204,9 @@ class Evaluator {
                     // Convert to USD first if needed, then to crypto
                     var usdAmount = value.number
                     if let sourceUnit = value.unit, sourceUnit.category == .currency {
-                        let usdUnit = UnitConverter.shared.unit(named: "usd")!
+                        guard let usdUnit = UnitConverter.shared.unit(named: "usd") else {
+                            return .error("USD unit unavailable")
+                        }
                         usdAmount = UnitConverter.shared.convert(value.number, from: sourceUnit, to: usdUnit)
                     }
                     if let cryptoAmount = CryptoPriceCache.shared.convertFromUSD(
@@ -241,12 +269,28 @@ class Evaluator {
         }
 
         let parser = Parser(tokens)
-        guard let ast = parser.parse() else {
-            return nil
+        let ast: ASTNode
+        do {
+            guard let parsed = try parser.parseStrict() else {
+                return nil
+            }
+            ast = parsed
+        } catch let error as ParseError {
+            return .error(error.message)
+        } catch {
+            return .error(error.localizedDescription)
         }
 
         do {
             let value = try evaluateNode(ast)
+            // Reject non-finite results so they surface as errors instead of
+            // rendering as "NaN"/"inf".
+            if value.number.isNaN {
+                return .error("Not a number")
+            }
+            if value.number.isInfinite {
+                return .error("Result is infinite")
+            }
             // Track result for sum (unless it's already tracked by assignment)
             if case .assignment = ast {
                 // Already tracked in evaluateNode
@@ -264,10 +308,7 @@ class Evaluator {
     /// Parse "X% of what is Y" → Y / (X/100)
     /// Example: "20% of what is 30 cm" → 150 cm
     private func tryParseReversePercentage(_ input: String) -> EvaluationResult? {
-        let pattern = try! NSRegularExpression(
-            pattern: #"^(\d+(?:\.\d+)?)\s*%\s+of\s+what\s+is\s+(.+)$"#,
-            options: .caseInsensitive
-        )
+        let pattern = EvalRegex.reversePercentage
 
         let range = NSRange(input.startIndex..., in: input)
         guard let match = pattern.firstMatch(in: input, options: [], range: range) else {
@@ -293,12 +334,21 @@ class Evaluator {
         let savedSectionValues = sectionValues
         let savedSectionCurrencyOrder = sectionCurrencyOrder
         let savedInBlockComment = inBlockComment
+        // CSS unit config (emSize/remSize/ppi) lives on the UnitConverter
+        // singleton and can be mutated by assignments like `em = 14px`; the
+        // recursive evaluate() below would otherwise leak such changes.
+        let savedEmSize = UnitConverter.shared.emSize
+        let savedRemSize = UnitConverter.shared.remSize
+        let savedPpi = UnitConverter.shared.ppi
 
         defer {
             variables = savedVariables
             sectionValues = savedSectionValues
             sectionCurrencyOrder = savedSectionCurrencyOrder
             inBlockComment = savedInBlockComment
+            UnitConverter.shared.emSize = savedEmSize
+            UnitConverter.shared.remSize = savedRemSize
+            UnitConverter.shared.ppi = savedPpi
         }
 
         if let valueResult = evaluate(valueStr) {
@@ -323,10 +373,10 @@ class Evaluator {
             let parts = original.components(separatedBy: "=")
             if parts.count == 2 {
                 varName = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                    .filter { !$0.isASCII || $0.asciiValue! >= 32 } // Remove control chars
+                    .filter { !$0.isASCII || ($0.asciiValue ?? 0) >= 32 } // Remove control chars
                     .lowercased()
                 expr = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                    .filter { !$0.isASCII || $0.asciiValue! >= 32 } // Remove control chars
+                    .filter { !$0.isASCII || ($0.asciiValue ?? 0) >= 32 } // Remove control chars
                     .lowercased()
             }
         }
@@ -644,7 +694,9 @@ class Evaluator {
             if let srcUnit = sourceUnitName, let sourceUnit = UnitConverter.shared.unit(named: srcUnit),
                sourceUnit.category == .currency
             {
-                let usdUnit = UnitConverter.shared.unit(named: "usd")!
+                guard let usdUnit = UnitConverter.shared.unit(named: "usd") else {
+                    return .error("USD unit unavailable")
+                }
                 usdAmount = UnitConverter.shared.convert(amount, from: sourceUnit, to: usdUnit)
             } else if let srcUnit = sourceUnitName, CryptoPriceCache.shared.isCrypto(srcUnit) {
                 // Crypto to crypto
@@ -669,7 +721,9 @@ class Evaluator {
             // Crypto to fiat
             if let usdAmount = CryptoPriceCache.shared.convertToUSD(amount: amount, crypto: srcUnit) {
                 if let targetUnit = UnitConverter.shared.unit(named: targetName), targetUnit.category == .currency {
-                    let usdUnit = UnitConverter.shared.unit(named: "usd")!
+                    guard let usdUnit = UnitConverter.shared.unit(named: "usd") else {
+                        return .error("USD unit unavailable")
+                    }
                     let converted = UnitConverter.shared.convert(usdAmount, from: usdUnit, to: targetUnit)
                     return .number(converted, targetUnit)
                 }
@@ -699,9 +753,11 @@ class Evaluator {
         result = result.replacingOccurrences(of: " minus ", with: " - ", options: .caseInsensitive)
         result = result.replacingOccurrences(of: " times ", with: " * ", options: .caseInsensitive)
         result = result.replacingOccurrences(of: " divided by ", with: " / ", options: .caseInsensitive)
+        // Normalize the Unicode multiplication sign to "*" so it survives the
+        // operator classification below (which only knows ASCII operators).
+        result = result.replacingOccurrences(of: "×", with: " * ")
         // Only replace "x" with "*" when it's between numbers (e.g., "5 x 3")
-        let xPattern = try! NSRegularExpression(pattern: #"(\d)\s+x\s+(\d)"#, options: .caseInsensitive)
-        result = xPattern.stringByReplacingMatches(
+        result = EvalRegex.xAsMultiply.stringByReplacingMatches(
             in: result,
             options: [],
             range: NSRange(result.startIndex..., in: result),
@@ -710,11 +766,7 @@ class Evaluator {
 
         // Remove "for <word(s)>" phrases - e.g., "for lychee", "for moon cakes"
         // But keep "for" if it's not followed by descriptive text
-        let forPattern = try! NSRegularExpression(
-            pattern: #"\s+for\s+[a-zA-Z][a-zA-Z\s]*?(?=\s*[+\-*/]|\s*$)"#,
-            options: .caseInsensitive
-        )
-        result = forPattern.stringByReplacingMatches(
+        result = EvalRegex.forPhrase.stringByReplacingMatches(
             in: result,
             options: [],
             range: NSRange(result.startIndex..., in: result),
@@ -723,11 +775,7 @@ class Evaluator {
 
         // Remove "of <descriptive>" but NOT "of" when used in "10% of 100"
         // Remove "on <word>" phrases - e.g., "on groceries"
-        let onPattern = try! NSRegularExpression(
-            pattern: #"\s+on\s+[a-zA-Z][a-zA-Z\s]*?(?=\s*[+\-*/]|\s*$)"#,
-            options: .caseInsensitive
-        )
-        result = onPattern.stringByReplacingMatches(
+        result = EvalRegex.onPhrase.stringByReplacingMatches(
             in: result,
             options: [],
             range: NSRange(result.startIndex..., in: result),
@@ -735,11 +783,7 @@ class Evaluator {
         )
 
         // Remove "from <word>" phrases
-        let fromPattern = try! NSRegularExpression(
-            pattern: #"\s+from\s+[a-zA-Z][a-zA-Z\s]*?(?=\s*[+\-*/]|\s*$)"#,
-            options: .caseInsensitive
-        )
-        result = fromPattern.stringByReplacingMatches(
+        result = EvalRegex.fromPhrase.stringByReplacingMatches(
             in: result,
             options: [],
             range: NSRange(result.startIndex..., in: result),
@@ -748,7 +792,7 @@ class Evaluator {
 
         // Remove descriptive words that follow numbers (like "18 apples" → "18")
         // Keep: numbers, operators, units, variables, keywords, and standalone identifiers
-        let keywords = Set(["in", "to", "as", "of", "sum", "total", "average", "avg", "count"])
+        let keywords = Set(["in", "to", "as", "of", "off", "sum", "total", "average", "avg", "count"])
         let tokens = result.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
         var cleanedTokens: [String] = []
 
@@ -788,8 +832,7 @@ class Evaluator {
         result = cleanedTokens.joined(separator: " ")
 
         // Clean up multiple spaces
-        let spacePattern = try! NSRegularExpression(pattern: #"\s+"#, options: [])
-        result = spacePattern.stringByReplacingMatches(
+        result = EvalRegex.spaces.stringByReplacingMatches(
             in: result,
             options: [],
             range: NSRange(result.startIndex..., in: result),
@@ -800,9 +843,8 @@ class Evaluator {
     }
 
     private func containsExpression(_ input: String) -> Bool {
-        let mathPattern = try! NSRegularExpression(pattern: "[0-9$€£¥฿+\\-*/^%=]", options: [])
         let range = NSRange(input.startIndex..., in: input)
-        return mathPattern.firstMatch(in: input, options: [], range: range) != nil
+        return EvalRegex.math.firstMatch(in: input, options: [], range: range) != nil
     }
 
     func evaluateNode(_ node: ASTNode) throws -> Value {
@@ -835,15 +877,22 @@ class Evaluator {
             case .multiply:
                 return leftVal * rightVal
             case .divide:
+                guard rightVal.number != 0 else {
+                    throw EvalError("Division by zero")
+                }
                 return leftVal / rightVal
             case .power:
-                return Value(pow(leftVal.number, rightVal.number), unit: leftVal.unit)
+                let result = pow(leftVal.number, rightVal.number)
+                if result.isNaN || result.isInfinite {
+                    throw EvalError("Invalid power")
+                }
+                return Value(result, unit: leftVal.unit)
             case .percentageAdd:
-                let percent = rightVal.number / 100.0
-                return Value(leftVal.number * (1 + percent), unit: leftVal.unit)
+                // rightVal is a .percentage node, already divided by 100 by
+                // evaluateNode(.percentage), so use it as the fraction directly.
+                return Value(leftVal.number * (1 + rightVal.number), unit: leftVal.unit)
             case .percentageSubtract:
-                let percent = rightVal.number / 100.0
-                return Value(leftVal.number * (1 - percent), unit: leftVal.unit)
+                return Value(leftVal.number * (1 - rightVal.number), unit: leftVal.unit)
             }
 
         case let .unaryMinus(operand):
@@ -870,7 +919,7 @@ class Evaluator {
             // $5 as a % of $10 = 50%
             let num = try evaluateNode(numerator)
             let denom = try evaluateNode(denominator)
-            guard denom.number != 0 else { return Value(.nan) }
+            guard denom.number != 0 else { throw EvalError("Division by zero") }
             return Value((num.number / denom.number) * 100.0, unit: nil)
 
         case let .functionCall(name, arg):
@@ -878,6 +927,7 @@ class Evaluator {
             let result: Double
             switch name.lowercased() {
             case "sqrt":
+                guard val.number >= 0 else { throw EvalError("sqrt of a negative number") }
                 result = sqrt(val.number)
             case "sin":
                 result = sin(val.number) // Expects radians (degrees converted in parser)
@@ -886,8 +936,10 @@ class Evaluator {
             case "tan":
                 result = tan(val.number)
             case "ln":
+                guard val.number > 0 else { throw EvalError("ln of a non-positive number") }
                 result = log(val.number) // Natural log
             case "log":
+                guard val.number > 0 else { throw EvalError("log of a non-positive number") }
                 result = log10(val.number) // Base 10 log
             case "abs":
                 result = abs(val.number)
@@ -909,6 +961,9 @@ class Evaluator {
             switch name.lowercased() {
             case "log":
                 // log base val1 of val2
+                guard val1.number > 0, val1.number != 1, val2.number > 0 else {
+                    throw EvalError("Invalid log arguments")
+                }
                 result = log(val2.number) / log(val1.number)
             default:
                 throw EvalError("Unknown function: \(name)")

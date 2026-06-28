@@ -12,6 +12,7 @@ enum Token: Equatable {
     case leftParen
     case rightParen
     case equals
+    case comma
     case to  // for unit conversion: "5 km to miles"
     case of  // for "half of", "10% of"
     case off // for "10% off $100"
@@ -19,6 +20,24 @@ enum Token: Equatable {
     case currency(String, Double) // $, €, £ with value
     case function(String) // sqrt, sin, cos, tan, log
     case eof
+}
+
+extension Tokenizer {
+    /// The authoritative keyword/operator lexicon. Single source of truth that
+    /// mirrors the `switch` in `tokenize()`. Other components (e.g.
+    /// `SyntaxHighlighter`) read this instead of maintaining a parallel set so
+    /// the lexer and highlighter can't drift.
+    static let keywords: Set<String> = [
+        "to", "in", "as", "of", "off", "by",
+        "plus", "and", "minus", "subtract",
+        "times", "multiplied", "divided", "over",
+        "squared", "cubed",
+        "half", "quarter", "third", "double", "triple",
+        "square", "root",
+        // Evaluator-level aggregate keywords (not lexer tokens, but recognized
+        // by the evaluator and highlighted as keywords).
+        "sum", "total", "average", "avg", "count",
+    ]
 }
 
 class Tokenizer {
@@ -50,23 +69,47 @@ class Tokenizer {
     private func readNumber() -> Double? {
         var numStr = ""
         var hasDecimal = false
+        var lastWasDigit = false // tracks digit on either side of a separator
         
         while let char = currentChar {
             if char.isNumber {
                 numStr.append(char)
+                lastWasDigit = true
                 advance()
             } else if char == "." && !hasDecimal {
+                // Reject a leading or dangling dot ("." / "1.") so it parses
+                // cleanly rather than silently becoming a number.
+                guard lastWasDigit else { return nil }
                 hasDecimal = true
                 numStr.append(char)
                 advance()
             } else if char == "," {
-                // Allow comma as thousands separator
+                // Only treat a comma as a thousands separator when the next
+                // char is a digit ("1,000"). Otherwise stop reading the number
+                // here WITHOUT consuming the comma, so it can be emitted as a
+                // .comma token by the operator switch.
+                let nextIndex = input.index(after: index)
+                let nextIsDigit = nextIndex < input.endIndex && input[nextIndex].isNumber
+                guard lastWasDigit, nextIsDigit else {
+                    break
+                }
+                advance()
+            } else if char == "_" {
+                // Underscore as thousands separator: only between digits.
+                let nextIndex = input.index(after: index)
+                let nextIsDigit = nextIndex < input.endIndex && input[nextIndex].isNumber
+                guard lastWasDigit, nextIsDigit else {
+                    break
+                }
                 advance()
             } else {
                 break
             }
         }
         
+        // Reject a trailing dot left by "1." — Double("1.") happens to succeed
+        // but we want consistent, strict number lexing.
+        if numStr.hasSuffix(".") { return Double(numStr.dropLast()) }
         return Double(numStr)
     }
     
@@ -200,6 +243,9 @@ class Tokenizer {
                 advance()
             case "=":
                 tokens.append(.equals)
+                advance()
+            case ",":
+                tokens.append(.comma)
                 advance()
             case "°":
                 // Degree symbol - mark previous number as degrees
