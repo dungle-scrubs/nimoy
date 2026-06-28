@@ -24,7 +24,7 @@ opt_in_rules:
   - empty_string
   - fatal_error_message
   - first_where
-  # - force_unwrapping  # Enable later
+  - force_unwrapping  # Enabled: critical force-unwraps removed
   # - implicitly_unwrapped_optional  # Enable later
   - last_where
   - legacy_random
