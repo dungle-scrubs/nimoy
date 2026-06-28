@@ -1,5 +1,8 @@
 import AppKit
 import Foundation
+import os.log
+
+private let logger = Logger(subsystem: "com.nimoy.app", category: "ExcelExporter")
 
 /// Exports Nimoy documents to Excel format (.xlsx)
 /// XLSX is a zip archive containing XML files
@@ -275,7 +278,7 @@ class ExcelExporter {
             return xlsxFile
 
         } catch {
-            print("Excel export error: \(error)")
+            logger.error("Excel export error: \(error.localizedDescription)")
             try? FileManager.default.removeItem(at: xlsxDir)
             return nil
         }
