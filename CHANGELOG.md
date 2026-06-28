@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4](https://github.com/dungle-scrubs/nimoy/compare/v0.1.3...v0.1.4) (2026-06-28)
+
+
+### Maintenance
+
+* **ci:** remove macOS-only jobs and heavy release build ([#10](https://github.com/dungle-scrubs/nimoy/issues/10)) ([e8096de](https://github.com/dungle-scrubs/nimoy/commit/e8096de45ce6f1d2a18841c9e5f55d5237f5e432))
+* **deps:** bump actions/checkout from 6 to 7 ([#13](https://github.com/dungle-scrubs/nimoy/issues/13)) ([5571097](https://github.com/dungle-scrubs/nimoy/commit/5571097ce2e2d2c93ded320e817917dd36cfe36f))
+* **deps:** bump googleapis/release-please-action from 4 to 5 ([#12](https://github.com/dungle-scrubs/nimoy/issues/12)) ([f30f04a](https://github.com/dungle-scrubs/nimoy/commit/f30f04abde8e626e615e915bb21b689cb189e6ba))
+
 ## [0.1.3](https://github.com/dungle-scrubs/nimoy/compare/v0.1.2...v0.1.3) (2026-02-24)
 
 
