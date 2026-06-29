@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+# Nimoy is built, tested, signed, and notarized locally — never on GitHub
+# runners. The only CI job here is the secret scan, which needs no macOS
+# toolchain. See scripts/release-local.sh for the local release flow.
 jobs:
   secret-scan:
     name: Secret scan
@@ -18,30 +21,3 @@ jobs:
           fetch-depth: 0
       - name: Run TruffleHog
         run: docker run --rm -v "$PWD:/repo" trufflesecurity/trufflehog:latest git file:///repo --results=verified --fail
-
-  build-and-test:
-    name: Build & test
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode.app
-
-      - name: Build
-        run: |
-          xcodebuild build \
-            -project Nimoy.xcodeproj \
-            -scheme Nimoy \
-            -configuration Debug \
-            -destination 'platform=macOS' \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
-
-      - name: Test
-        run: |
-          xcodebuild test \
-            -project Nimoy.xcodeproj \
-            -scheme Nimoy \
-            -configuration Debug \
-            -destination 'platform=macOS' \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
