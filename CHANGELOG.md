@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6](https://github.com/dungle-scrubs/nimoy/compare/v0.1.5...v0.1.6) (2026-06-29)
+
+
+### Added
+
+* Nimoy 0.1.5 ([e14a16c](https://github.com/dungle-scrubs/nimoy/commit/e14a16ce71a8e7341d29b268c9b5190d22431061))
+
 ## [0.1.5](https://github.com/dungle-scrubs/nimoy/compare/v0.1.4...v0.1.5) (2026-06-29)
 
 
